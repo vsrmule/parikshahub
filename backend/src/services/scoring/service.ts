@@ -13,9 +13,14 @@ import { QUESTIONS } from '../../shared/sheet-format.js';
 import { publicationModule } from './publication.js';
 import { scoreSheet, type AnswerKey, type SheetScore } from './engine.js';
 
-export const RESCORE_BATCH = 500;
+export const RESCORE_BATCH = () => parseInt(process.env.RESCORE_BATCH ?? '500', 10);
 /** Which shape of SheetScored this producer emits (scenario 17: old and new producers side by side). */
-const SHEET_SCORED_VERSION = () => parseInt(process.env.SHEET_SCORED_VERSION ?? '2', 10);
+let alternate = 0;
+const SHEET_SCORED_VERSION = () => {
+  // In-process only: 'mixed' stands in for an old (v1) and a new (v2) worker both consuming the queue.
+  if (process.env.SHEET_SCORED_VERSION === 'mixed') return (alternate++ % 2) + 1;
+  return parseInt(process.env.SHEET_SCORED_VERSION ?? '2', 10);
+};
 
 /** Test hook for crash injection inside a scoring transaction (scenario 11). */
 export const faults: { midBatch?: () => Promise<void> | void } = {};
@@ -68,8 +73,8 @@ export function scoringModule(d: Deps): ServiceModule {
 
   async function enqueueRescore(tx: Db, key: any, priority: number) {
     const ids = (await tx.query(`SELECT sheet_id FROM sheets WHERE shift=$1 AND scoreable ORDER BY sheet_id`, [key.shift])).map((x: any) => x.sheet_id);
-    for (let i = 0; i < ids.length; i += RESCORE_BATCH) {
-      await emit.job(tx, JOBS.scoring.name, 'score.batch', key.id, { keyId: key.id, sheetIds: ids.slice(i, i + RESCORE_BATCH) }, { priority });
+    for (let i = 0, b = RESCORE_BATCH(); i < ids.length; i += b) {
+      await emit.job(tx, JOBS.scoring.name, 'score.batch', key.id, { keyId: key.id, sheetIds: ids.slice(i, i + b) }, { priority });
     }
     return ids.length;
   }

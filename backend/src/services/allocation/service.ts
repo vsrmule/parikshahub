@@ -94,6 +94,22 @@ export function allocationModule(d: Deps, cfg: AllocationConfig): ServiceModule 
         WHERE sa.centre_id=$1 AND sa.shift=$2 AND sa.status='active' ORDER BY sa.seat_no`, [centreId, shift]));
   });
 
+  r.get('/admin/allocation/readiness', requireRole('controller', 'admin'), async (_req, res) => {
+    const [x] = await db.query(`SELECT count(*)::int AS candidates, count(*) FILTER (WHERE fee_ok)::int AS "feeOk" FROM candidates`);
+    res.json(x);
+  });
+
+  /** Active seat assignments, paged by roll number (for audits and the scenario runner). */
+  r.get('/admin/assignments', requireRole('controller', 'admin'), async (req, res) => {
+    const after = String(req.query.after ?? '');
+    const limit = Math.min(Number(req.query.limit ?? 1000), 10000);
+    const centre = req.query.centreId ? String(req.query.centreId) : null;
+    res.json(await db.query(
+      `SELECT sa.applicant_id, sa.roll_no, sa.centre_id, sa.shift, sa.seat_no, sa.ground_floor, sa.scribe, sa.reason, c.application_no, c.dob::text AS dob
+         FROM seat_assignments sa JOIN candidates c ON c.applicant_id = sa.applicant_id
+        WHERE sa.status='active' AND sa.roll_no > $1 AND ($3::text IS NULL OR sa.centre_id = $3) ORDER BY sa.roll_no LIMIT $2`, [after, limit, centre]));
+  });
+
   async function progress() {
     const [p] = await db.query(`
       SELECT count(*) FILTER (WHERE status='ready')::int AS ready, count(*) FILTER (WHERE status='pending')::int AS pending,
@@ -306,6 +322,7 @@ export function allocationModule(d: Deps, cfg: AllocationConfig): ServiceModule 
     });
     const key = `admit-cards/${c.applicant_id}/${c.id}.pdf`; // deterministic: a retry overwrites, never duplicates
     await store.put(key, pdf, 'application/pdf');
+    await allocationFaults.afterPdfStored?.(); // crash point for scenario 4 (file written, row not yet updated)
     await db.tx(async (tx) => {
       const done = await tx.query(`UPDATE admit_cards SET status='ready', object_key=$2, generated_at=$3 WHERE id=$1 AND status='pending' RETURNING id`, [c.id, key, nowIso()]);
       if (!done.length) return; // revoked while we rendered: the replacement is already queued
@@ -410,3 +427,6 @@ export function allocationModule(d: Deps, cfg: AllocationConfig): ServiceModule 
 
   return { name: 'allocation', router: r, consumers, workers, sweepers, invariants };
 }
+
+/** Test hook: crash a card worker between writing the PDF and recording it (scenario 4). */
+export const allocationFaults: { afterPdfStored?: () => Promise<void> | void } = {};

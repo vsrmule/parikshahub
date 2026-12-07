@@ -53,10 +53,11 @@ export function resultsModule(d: Deps, opts: { cache?: Redis; history?: HistoryS
         return;
       case EV.AdmitCardIssued: {
         const summary = { rollNo: p.rollNo, centreName: p.centreName, district: p.district, shift: p.shift, seatNo: p.seatNo, version: p.version };
+        const own = { ...summary, verify: `/verify/${p.qrToken}` }; // the owner may see their own card's QR link
         await tx.query(
           `INSERT INTO admit_status (applicant_id, card_id, version, state, priority, object_key, summary, updated_at) VALUES ($1,$2,$3,'ready','bulk',$4,$5,$6)
            ON CONFLICT (applicant_id) DO UPDATE SET card_id=$2, version=$3, state='ready', object_key=$4, summary=$5, updated_at=$6
-           WHERE admit_status.version <= $3`, [p.applicantId, p.cardId, p.version, p.objectKey, JSON.stringify(summary), env.occurredAt]);
+           WHERE admit_status.version <= $3`, [p.applicantId, p.cardId, p.version, p.objectKey, JSON.stringify(own), env.occurredAt]);
         // A revocation that overtook this event already wrote valid=false: DO NOTHING keeps it invalid.
         await tx.query(`INSERT INTO qr_tokens (token, card_id, applicant_id, valid, summary) VALUES ($1,$2,$3,true,$4) ON CONFLICT (token) DO NOTHING`,
           [p.qrToken, p.cardId, p.applicantId, JSON.stringify(summary)]);

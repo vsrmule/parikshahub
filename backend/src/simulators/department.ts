@@ -10,12 +10,12 @@ import { hmacVerify } from '../shared/hash.js';
  */
 export function departmentSimulator(secretFor: (dept: string) => string) {
   const app = express();
-  app.use(express.text({ type: '*/*', limit: '20mb' }));
   const faults = { down: [] as string[] };
   const received = new Map<string, { seq: number; id: string; type: string; revision: number; added: string[]; removed: string[] }[]>();
   let badSignatures = 0;
 
-  app.post('/hooks/:dept', (req, res) => {
+  // Raw text: the signature is over the exact bytes received.
+  app.post('/hooks/:dept', express.text({ type: '*/*', limit: '20mb' }), (req, res) => {
     const dept = req.params.dept;
     if (faults.down.includes(dept)) { res.status(503).send('down'); return; }
     const sig = String(req.header('x-ph-signature') ?? '');
@@ -31,7 +31,7 @@ export function departmentSimulator(secretFor: (dept: string) => string) {
   });
   app.get('/received/:dept', (req, res) => { res.json(received.get(req.params.dept) ?? []); });
   app.get('/received', (_req, res) => { res.json({ badSignatures, departments: Object.fromEntries([...received.entries()].map(([k, v]) => [k, v.length])) }); });
-  app.post('/control', (req, res) => { Object.assign(faults, req.body); res.json(faults); });
+  app.post('/control', express.json(), (req, res) => { Object.assign(faults, req.body); res.json(faults); });
   app.get('/healthz', (_req, res) => { res.json({ ok: true }); });
   return { app, faults, received };
 }

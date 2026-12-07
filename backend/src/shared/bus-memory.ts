@@ -5,7 +5,7 @@ import { withTrace } from './trace.js';
 import type { Rng } from './rng.js';
 
 interface Msg { env: Envelope; attempt: number; priority: number; seq: number }
-interface Q { spec?: SubscribeSpec; msgs: Msg[]; dlq: Msg[]; paused: boolean }
+interface Q { spec?: SubscribeSpec; msgs: Msg[]; dlq: Msg[]; paused: boolean; budget?: number }
 
 /**
  * In-memory broker with the same at-least-once semantics as RabbitMQ, plus
@@ -47,7 +47,9 @@ export class MemoryBus implements Bus {
     this.q(spec.queue).spec = spec;
   }
 
-  pause(queue: string, paused = true) { this.q(queue).paused = paused; }
+  pause(queue: string, paused = true) { const q = this.q(queue); q.paused = paused; if (!paused) q.budget = undefined; }
+  /** Let a paused queue handle exactly `n` more deliveries, then pause it again (a worker that stops part-way). */
+  allow(queue: string, n: number) { const q = this.q(queue); q.paused = false; q.budget = n; }
   dlq(queue: string) { return this.q(queue).dlq.map((m) => m.env); }
   depth(queue: string) { return this.q(queue).msgs.length; }
 
@@ -66,6 +68,7 @@ export class MemoryBus implements Bus {
         if (a.priority > b.priority || (a.priority === b.priority && a.seq < b.seq)) idx = i;
       }
     }
+    if (q.budget !== undefined && --q.budget <= 0) { q.paused = true; q.budget = undefined; }
     return [q, q.msgs.splice(idx, 1)[0]];
   }
 

@@ -41,10 +41,10 @@ export interface InProcess {
   stop(): Promise<void>;
 }
 
-async function reserve(): Promise<{ server: http.Server; url: string; attach: (app: express.Express | http.RequestListener) => void }> {
+async function reserve(state: { closing: boolean }): Promise<{ server: http.Server; url: string; attach: (app: express.Express | http.RequestListener) => void }> {
   let handler: http.RequestListener = (_q, s) => { s.statusCode = 503; s.end(); };
-  const server = http.createServer((q, s) => handler(q, s));
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const server = http.createServer((q, s) => (state.closing ? (s.statusCode = 503, s.end()) : handler(q, s)));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', 4096, () => r()));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { server, url, attach: (app) => { handler = app as http.RequestListener; } };
 }
@@ -56,8 +56,9 @@ export async function startInProcess(o: { tuning?: Partial<Tuning>; sweepEveryMs
   const gatewaySecret = 'sim-gateway-secret';
   const tuning: Tuning = { ...DEFAULT_TUNING, ...(o.tuning ?? {}) };
 
+  const state = { closing: false };
   const slots: Record<string, Awaited<ReturnType<typeof reserve>>> = {};
-  for (const n of [...SERVICES, 'gateway', 'payment', 'sms', 'whatsapp', 'department']) slots[n] = await reserve();
+  for (const n of [...SERVICES, 'gateway', 'payment', 'sms', 'whatsapp', 'department']) slots[n] = await reserve(state);
   const gw = () => slots.gateway.url;
 
   const sims = {
@@ -147,6 +148,7 @@ export async function startInProcess(o: { tuning?: Partial<Tuning>; sweepEveryMs
     startService(name) { stopped.delete(name); for (const c of [...modules[name].consumers, ...modules[name].workers]) bus.pause(c.queue, false); },
     async stop() {
       running = false;
+      state.closing = true;
       await pumping.catch(() => {});
       for (const s of Object.values(slots)) s.server.close();
       for (const d of Object.values(dbs)) await d.close();

@@ -61,6 +61,12 @@ export function messagingSimulator(name: 'sms' | 'whatsapp', opts: { receiptUrl:
     }
     res.json({ ...stats, delivered: stats.accepted - stats.dropped, duplicateDeliveries: duplicates });
   });
+  /** Per recipient: how many messages actually reached the phone (dropped ones excluded). */
+  app.get('/recipients', (_req, res) => {
+    const out: Record<string, number> = {};
+    for (const m of sent.values()) if (!m.dropped) out[m.to] = (out[m.to] ?? 0) + 1;
+    res.json(out);
+  });
   app.get('/phones/:to', (req, res) => { res.json([...sent.values()].filter((m) => m.to === req.params.to && !m.dropped).map((m) => m.text)); });
   app.post('/control', (req, res) => { Object.assign(faults, req.body); res.json(faults); });
   app.get('/healthz', (_req, res) => { res.json({ ok: true }); });

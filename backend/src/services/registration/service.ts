@@ -42,7 +42,7 @@ export function registrationModule(d: Deps, gw: PaymentGateway, cfg: Registratio
   const r = Router();
 
   // ------------------------------------------------------------------ applicants
-  async function register(tx: Db, input: z.infer<typeof applicantInput>, trustedTime: boolean) {
+  async function register(tx: Db, input: z.infer<typeof applicantInput>, trustedTime: boolean, passwordHash?: string) {
     const id = randomUUID();
     const appliedAt = trustedTime && input.appliedAt ? new Date(input.appliedAt) : clock.now();
     const applicationNo = (trustedTime && input.applicationNo) || `SSRB${appliedAt.getUTCFullYear()}${id.slice(0, 8).toUpperCase()}`;
@@ -52,7 +52,7 @@ export function registrationModule(d: Deps, gw: PaymentGateway, cfg: Registratio
          ground_floor, scribe, applied_at, fee_status, password_hash)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
       [id, applicationNo, input.name, input.dob, input.phone, input.email, input.category.toUpperCase(), input.districtPrefs, input.deptPrefs,
-        input.groundFloor, input.scribe, appliedAt.toISOString(), waived ? 'waived' : 'unpaid', hashPassword(input.password)]);
+        input.groundFloor, input.scribe, appliedAt.toISOString(), waived ? 'waived' : 'unpaid', passwordHash ?? hashPassword(input.password)]);
     const pub = { applicantId: id, applicationNo, name: input.name, dob: input.dob, phone: input.phone, email: input.email,
       districtPrefs: input.districtPrefs, deptPrefs: input.deptPrefs, groundFloor: input.groundFloor, scribe: input.scribe,
       appliedAt: appliedAt.toISOString(), category: input.category.toUpperCase() };
@@ -70,15 +70,16 @@ export function registrationModule(d: Deps, gw: PaymentGateway, cfg: Registratio
   /** Bulk import for demo data / scale tests (admin only). */
   r.post('/admin/applicants/bulk', requireRole('admin'), async (req, res) => {
     const items = z.array(applicantInput).max(5000).parse(req.body.applicants);
-    const fast = hashPassword('demo'); // one hash for the batch: bulk demo data only
+    // Bulk demo/scale data: one password hash per distinct password in the batch, not one scrypt per applicant.
+    const hashes = new Map<string, string>();
+    const hashFor = (pw: string) => { if (!hashes.has(pw)) hashes.set(pw, hashPassword(pw)); return hashes.get(pw)!; };
     const out = await db.tx(async (tx) => {
       const ids = [];
       for (const it of items) {
         const exists = it.applicationNo ? await tx.query(`SELECT id FROM applicants WHERE application_no=$1`, [it.applicationNo]) : [];
         if (exists.length) { ids.push(exists[0].id); continue; } // idempotent re-import
-        ids.push((await register(tx, { ...it, password: 'x' }, true)).id);
+        ids.push((await register(tx, it, true, hashFor(it.password))).id);
       }
-      await tx.query(`UPDATE applicants SET password_hash=$1 WHERE id = ANY($2::uuid[]) AND password_hash <> $1`, [fast, ids]);
       return ids;
     });
     res.json({ count: out.length });
@@ -237,6 +238,28 @@ export function registrationModule(d: Deps, gw: PaymentGateway, cfg: Registratio
 
   r.post('/payments/exam-fee', requireRole('candidate'), async (req, res) => {
     res.json(await startPayment(req.principal!.applicantId!, 'exam_fee', null, EXAM_FEE_PAISE));
+  });
+
+  /**
+   * Offline fee (bank challan) reconciliation by Finance. Goes through exactly the
+   * same settle path as a gateway success, so the "charged once" rules apply. Also
+   * how demo/scale data is loaded without 9 lakh gateway round trips.
+   */
+  r.post('/admin/payments/offline', requireRole('finance', 'admin'), async (req, res) => {
+    const { applicationNos } = z.object({ applicationNos: z.array(z.string()).max(5000) }).parse(req.body);
+    let settled = 0;
+    await db.tx(async (tx) => {
+      for (const no of applicationNos) {
+        const [a] = await tx.query(`SELECT id FROM applicants WHERE application_no=$1`, [no]);
+        if (!a) continue;
+        const ref = `CHALLAN-${no}`;
+        await tx.query(
+          `INSERT INTO payment_attempts (id, applicant_id, purpose, amount_paise, gateway_ref, status, created_at)
+           VALUES ($1,$2,'exam_fee',$3,$4,'pending',$5) ON CONFLICT (gateway_ref) DO NOTHING`, [randomUUID(), a.id, EXAM_FEE_PAISE, ref, clock.now().toISOString()]);
+        if ((await applyGatewayStatus(tx, ref, 'succeeded', 'challan', `challan:${no}`, { no })) === 'succeeded') settled++;
+      }
+    });
+    res.json({ settled });
   });
 
   r.get('/payments/mine', requireRole('candidate'), async (req, res) => {
