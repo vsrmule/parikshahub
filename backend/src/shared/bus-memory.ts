@@ -16,7 +16,7 @@ export class MemoryBus implements Bus {
   queues = new Map<string, Q>();
   history: Envelope[] = [];
   private seq = 0;
-  faults = { duplicateRate: 0, reorder: false, rng: undefined as Rng | undefined };
+  faults = { duplicateRate: 0, reorder: false, rng: undefined as Rng | undefined, maxAttempts: undefined as number | undefined };
 
   private q(name: string): Q {
     let q = this.queues.get(name);
@@ -51,6 +51,7 @@ export class MemoryBus implements Bus {
   /** Let a paused queue handle exactly `n` more deliveries, then pause it again (a worker that stops part-way). */
   allow(queue: string, n: number) { const q = this.q(queue); q.paused = false; q.budget = n; }
   dlq(queue: string) { return this.q(queue).dlq.map((m) => m.env); }
+  allDlq() { return [...this.queues.entries()].flatMap(([name, q]) => q.dlq.map((m) => ({ queue: name, type: m.env.type }))); }
   depth(queue: string) { return this.q(queue).msgs.length; }
 
   private take(): [Q, Msg] | undefined {
@@ -81,7 +82,7 @@ export class MemoryBus implements Bus {
         await withTrace(m.env.traceId, () => q.spec!.handler(m.env));
       } catch (e) {
         const attempt = m.attempt + 1;
-        if (attempt >= (q.spec!.maxAttempts ?? 5)) q.dlq.push({ ...m, attempt });
+        if (attempt >= (this.faults.maxAttempts ?? q.spec!.maxAttempts ?? 5)) q.dlq.push({ ...m, attempt });
         else q.msgs.push({ ...m, attempt, seq: this.seq++ });
       }
     }
