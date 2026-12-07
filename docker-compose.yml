@@ -1,0 +1,131 @@
+# ParikshaHub: `docker compose up --build`, then open http://localhost:8080
+# Demo data is loaded by the one-shot `seed` container (skip it: SEED_STAGE=none).
+# Scale any worker:  docker compose up -d --scale admitcard-worker=4 --scale scoring-worker=3
+name: parikshahub
+
+x-app: &app
+  build: { context: ., target: runtime }
+  image: parikshahub:latest
+  restart: on-failure
+  environment: &env
+    DATABASE_URL_TEMPLATE: postgres://ph:ph@postgres:5432/{db}
+    AMQP_URL: amqp://ph:ph@rabbitmq:5672
+    REDIS_URL: redis://redis:6379
+    S3_ENDPOINT: http://minio:9000
+    S3_BUCKET: parikshahub
+    S3_KEY: minio
+    S3_SECRET: minio-secret
+    PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+    PAYMENT_URL: http://sim-payment:3000
+    SMS_URL: http://sim-sms:3000
+    WHATSAPP_URL: http://sim-whatsapp:3000
+    PAYMENT_CALLBACK_URL: http://gateway:3000/api/registration/payments/callback
+    GATEWAY_SECRET: ${GATEWAY_SECRET:-sim-gateway-secret}
+    JWT_SECRET: ${JWT_SECRET:-change-me-in-production-0123456789}
+    DEMO_PASSWORD: ${DEMO_PASSWORD:-demo123}
+    # Lets the admin console / scenario runner move the platform clock (demo only).
+    ALLOW_CLOCK_CONTROL: ${ALLOW_CLOCK_CONTROL:-true}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+  depends_on: &deps
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    minio: { condition: service_started }
+
+services:
+  # ---------------------------------------------------------------- infrastructure
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: ph, POSTGRES_PASSWORD: ph, POSTGRES_DB: ph }
+    command: ["postgres", "-c", "max_connections=400", "-c", "shared_buffers=256MB"]
+    volumes:
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U ph"], interval: 3s, retries: 40 }
+    ports: ["5432:5432"]
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment: { RABBITMQ_DEFAULT_USER: ph, RABBITMQ_DEFAULT_PASS: ph }
+    healthcheck: { test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"], interval: 5s, retries: 40 }
+    ports: ["5672:5672", "15672:15672"]
+
+  redis:
+    image: redis:7-alpine
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 3s, retries: 40 }
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address :9001
+    environment: { MINIO_ROOT_USER: minio, MINIO_ROOT_PASSWORD: minio-secret }
+    volumes: [miniodata:/data]
+    ports: ["9001:9001"]
+
+  # ---------------------------------------------------------------- edge
+  gateway:
+    <<: *app
+    environment: { <<: *env, ROLE: gateway }
+    depends_on: { redis: { condition: service_healthy } }
+    ports: ["8080:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 3s
+      retries: 40
+
+  # ---------------------------------------------------------------- services (API + event consumers + sweepers)
+  registration: { <<: *app, environment: { <<: *env, ROLE: registration } }
+  allocation:   { <<: *app, environment: { <<: *env, ROLE: allocation } }
+  scanning:     { <<: *app, environment: { <<: *env, ROLE: scanning } }
+  scoring:      { <<: *app, environment: { <<: *env, ROLE: scoring } }
+  results:      { <<: *app, environment: { <<: *env, ROLE: results, DB_POOL: "20", LOOKUP_RATE_PER_MIN: "${LOOKUP_RATE_PER_MIN:-120}" } }
+  notification: { <<: *app, environment: { <<: *env, ROLE: notification } }
+  audit:        { <<: *app, environment: { <<: *env, ROLE: audit } }
+
+  # ---------------------------------------------------------------- workers (scale these)
+  refund-worker:     { <<: *app, environment: { <<: *env, ROLE: refund-worker } }
+  allocation-worker: { <<: *app, environment: { <<: *env, ROLE: allocation-worker } }
+  admitcard-worker:  { <<: *app, environment: { <<: *env, ROLE: admitcard-worker } }
+  ingest-worker:     { <<: *app, environment: { <<: *env, ROLE: ingest-worker } }
+  scoring-worker:    { <<: *app, environment: { <<: *env, ROLE: scoring-worker } }
+  notify-worker:     { <<: *app, environment: { <<: *env, ROLE: notify-worker } }
+
+  # An old scoring worker that still emits SheetScored v1 (scenario 17: mixed versions).
+  scoring-worker-v1:
+    <<: *app
+    profiles: [legacy]
+    environment: { <<: *env, ROLE: scoring-worker, SHEET_SCORED_VERSION: "1" }
+
+  # ---------------------------------------------------------------- simulated outside world
+  sim-payment:    { <<: *app, depends_on: { redis: { condition: service_healthy } }, environment: { <<: *env, ROLE: sim-payment },    ports: ["8081:3000"] }
+  sim-sms:        { <<: *app, depends_on: { redis: { condition: service_healthy } }, environment: { <<: *env, ROLE: sim-sms },        ports: ["8082:3000"] }
+  sim-whatsapp:   { <<: *app, depends_on: { redis: { condition: service_healthy } }, environment: { <<: *env, ROLE: sim-whatsapp },   ports: ["8083:3000"] }
+  sim-department: { <<: *app, depends_on: { redis: { condition: service_healthy } }, environment: { <<: *env, ROLE: sim-department }, ports: ["8084:3000"] }
+  sim-hub:        { <<: *app, depends_on: { gateway: { condition: service_healthy } }, environment: { <<: *env, ROLE: sim-hub, GATEWAY_URL: http://gateway:3000 }, ports: ["8085:3000"] }
+
+  # ---------------------------------------------------------------- demo data (one-shot)
+  seed:
+    <<: *app
+    restart: "no"
+    depends_on: { gateway: { condition: service_healthy } }
+    command: ["node", "dist/scripts/seed.js", "--base", "http://gateway:3000", "--applicants", "${SEED_APPLICANTS:-1000}", "--stage", "${SEED_STAGE:-published}"]
+
+  # ---------------------------------------------------------------- tools (docker compose --profile tools run --rm <name> ...)
+  scenarios:
+    build: { context: ., target: tools }
+    profiles: [tools]
+    environment: { <<: *env, COMPOSE_FILE: /repo/docker-compose.yml, COMPOSE_PROJECT_NAME: parikshahub }
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock", "./:/repo:ro"]
+    entrypoint: ["npx", "tsx", "scripts/scenario-runner.ts", "--base", "http://gateway:3000", "--sims", "docker"]
+  loadtest:
+    build: { context: ., target: tools }
+    profiles: [tools]
+    entrypoint: ["npx", "tsx", "scripts/loadtest.ts", "--base", "http://gateway:3000"]
+  tests:
+    build: { context: ., target: tools }
+    profiles: [tools]
+    environment: { NODE_OPTIONS: --max-old-space-size=4096 }
+    entrypoint: ["npx", "vitest", "run"]
+
+volumes:
+  pgdata:
+  miniodata:

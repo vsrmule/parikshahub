@@ -10,6 +10,10 @@ export class HttpError extends Error {
 export function createApp(service: string) {
   const app = express();
   app.disable('x-powered-by');
+  // Services sit behind the gateway, which appends the client address to X-Forwarded-For.
+  // Trust exactly that many hops (1 = the gateway; 2 if a load balancer is in front of it),
+  // so req.ip is the real client and a caller cannot spoof it to dodge rate limits.
+  app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 1));
   app.use(express.json({ limit: '5mb' }));
   // Trace id: accepted from the caller or minted here, echoed back, carried into every event and job.
   app.use((req, res, next) => {

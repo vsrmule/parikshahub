@@ -8,6 +8,7 @@
  *   stages: registered | allocated | cards | exam | keys | published
  */
 import { eventually } from '../src/client/api.js';
+import { SERVICES } from '../src/gateway/server.js';
 import { makeCtx } from '../src/scenarios/ctx.js';
 import { setupExam, releaseCards, holdExam, uploadSheets, publishProvisionalKeys, waitScanningClosed, advance, publishFinalKeys, waitAllScored, requestRevision, loginAll, goLive } from '../src/scenarios/fixtures.js';
 
@@ -20,7 +21,13 @@ const defaultSims = (): SimUrls => ({ payment: arg('payment', 'http://sim-paymen
 export async function seed(base: string, applicants: number, stage: string, seedNo = 42, sims: SimUrls = defaultSims()) {
   const noop = { stop: async () => {}, kill: async () => {}, start: async () => {}, settle: async () => {} };
   const ctx = makeCtx(base, sims, noop, { seed: seedNo, scale: applicants, waitMs: 30 * 60_000 });
+  if (stage === 'none') { console.log('seed skipped (stage none)'); return; }
   const upto = STAGES.indexOf(stage);
+  if (upto < 0) throw new Error(`unknown stage ${stage}; one of ${STAGES.join(', ')}`);
+  // Containers come up in any order (crash-only): wait until every service answers through the gateway.
+  for (const svc of SERVICES) {
+    await eventually(`${svc} reachable`, async () => (await fetch(`${base}/api/${svc}/healthz`).catch(() => undefined))?.ok, 5 * 60_000, 1000);
+  }
   await loginAll(ctx);
   const existing = await ctx.api.ok('GET', '/api/allocation/admin/allocation/readiness', undefined, { as: 'controller' });
   if (existing.candidates > 0) { ctx.log(`already seeded (${existing.candidates} candidates); nothing to do`); return; }

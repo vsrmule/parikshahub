@@ -160,15 +160,22 @@ export function resultsModule(d: Deps, opts: { cache?: Redis; history?: HistoryS
     };
   }
 
-  /** Brute-force guard on the anonymous lookup (roll number + DOB). Fails open if Redis is down. */
+  /**
+   * Brute-force guard on the anonymous lookup (roll number + DOB): counts FAILED identity
+   * matches per client IP per minute, so guessing DOBs is throttled while a candidate
+   * refreshing their own result is not. Fails open if Redis is down.
+   */
+  const failKey = (req: Request) => `rl:${req.ip}:${Math.floor(Date.now() / 60000)}`;
+  const failLimit = () => Number(process.env.LOOKUP_RATE_PER_MIN ?? 120);
   async function rateLimit(req: Request) {
     if (!cache) return;
-    const key = `rl:${req.ip}:${Math.floor(Date.now() / 60000)}`;
-    try {
-      const n = await cache.incr(key);
-      if (n === 1) await cache.expire(key, 70);
-      if (n > Number(process.env.LOOKUP_RATE_PER_MIN ?? 120)) throw new HttpError(429, 'too many lookups; try again in a minute');
-    } catch (e) { if (e instanceof HttpError) throw e; }
+    let n = 0;
+    try { n = Number(await cache.get(failKey(req))) || 0; } catch { return; }
+    if (n >= failLimit()) throw new HttpError(429, 'too many failed lookups; try again in a minute');
+  }
+  async function lookupFailed(req: Request) {
+    if (!cache) return;
+    try { const n = await cache.incr(failKey(req)); if (n === 1) await cache.expire(failKey(req), 70); } catch { /* fail open */ }
   }
 
   // ------------------------------------------------------------------ public API
@@ -196,7 +203,7 @@ export function resultsModule(d: Deps, opts: { cache?: Redis; history?: HistoryS
     }
     // Invariant 10: the DOB must match; the same error either way, so it does not reveal which roll numbers exist.
     const [id] = await db.query(`SELECT applicant_id, dob::text AS dob FROM identities WHERE roll_no=$1`, [rollNo]);
-    if (!id || id.dob !== dob) throw new HttpError(404, 'no result for this roll number and date of birth');
+    if (!id || id.dob !== dob) { await lookupFailed(req); throw new HttpError(404, 'no result for this roll number and date of birth'); }
     const out = await resultFor(id.applicant_id);
     if (!out) throw new HttpError(404, 'no result for this roll number and date of birth');
     res.json(out);

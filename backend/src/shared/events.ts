@@ -78,7 +78,6 @@ export const EV = {
   ResultRevisionSealed: 'scoring.result.revision-sealed',
   SelectionPublished: 'scoring.selection.published',
 
-  NotificationDelivered: 'notification.delivered',
 } as const;
 
 /**

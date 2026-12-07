@@ -1,5 +1,6 @@
 import express from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createProxyMiddleware } from 'http-proxy-middleware';
@@ -41,7 +42,8 @@ export function staffPrincipal(username: string): Principal | undefined {
 export function gatewayApp(o: GatewayOptions) {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', true);
+  // Proxies in front of the gateway itself (a cloud load balancer = 1). Services trust one more hop (TRUST_PROXY_HOPS).
+  app.set('trust proxy', Number(process.env.EDGE_PROXY_HOPS ?? 0) || false);
   app.use((req, res, next) => {
     const id = req.header('x-trace-id') || randomUUID();
     req.headers['x-trace-id'] = id;
@@ -50,9 +52,12 @@ export function gatewayApp(o: GatewayOptions) {
   });
   app.get('/healthz', (_req, res) => { res.json({ ok: true, service: 'gateway' }); });
 
+  // Pooled keep-alive connections to the services: without an agent every request opens a
+  // new upstream socket and the upstream's `Connection: close` leaks back to the client.
+  const upstream = new http.Agent({ keepAlive: true, maxSockets: 512, maxFreeSockets: 64 });
   for (const name of SERVICES) {
     app.use(`/api/${name}`, createProxyMiddleware({
-      target: o.services[name], changeOrigin: true, proxyTimeout: 60_000,
+      target: o.services[name], agent: upstream, changeOrigin: true, xfwd: true, proxyTimeout: 60_000,
       on: { error: (_err, _req, res: any) => { if (!res.headersSent) { res.statusCode = 503; res.setHeader('content-type', 'application/json'); } res.end(JSON.stringify({ error: `${name} unavailable` })); } },
     }));
   }
