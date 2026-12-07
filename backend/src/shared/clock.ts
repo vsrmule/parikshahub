@@ -40,3 +40,9 @@ export class RedisClock implements Clock {
   now() { return new Date(Date.now() + this.offset); }
   stop() { if (this.timer) clearInterval(this.timer); }
 }
+
+/** In-process controllable clock (tests and the all-in-one demo): real time plus an offset. */
+export class OffsetClock implements Clock {
+  offsetMs = 0;
+  now() { return new Date(Date.now() + this.offsetMs); }
+}
