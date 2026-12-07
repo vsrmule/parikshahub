@@ -1,0 +1,466 @@
+openapi: 3.0.3
+info:
+  title: ParikshaHub API
+  version: 1.0.0
+  description: |
+    Every endpoint is reached through the gateway at `/api/<service>/…`. The gateway proxies
+    without business logic: it mints the `x-trace-id` header, logs staff in and serves the React app.
+
+    **Auth.** `Authorization: Bearer <JWT>`.
+    - Candidates get a token from `POST /api/registration/auth/login`.
+    - Staff, hubs, centres and departments get one from `POST /api/auth/staff`.
+
+    The demo usernames carry the role and scope:
+    - `admin`, `controller`, `finance`, `expert`, `reviewer`, `helpdesk`
+    - `hub-HUB01`, `centre-C0101`, `dept-DEPT01`
+
+    **Errors.** `{ "error": "message" }` with status 400 (validation), 401, 403, 404, 409 (conflict
+    or duplicate), 422 (bad upload checksum), 429 (too many failed result lookups) or 503 (service down).
+
+    **Tracing.** Send `x-trace-id` to correlate. It is echoed back and carried into every event and job
+    caused by the request. See `GET /api/admin/trace/{id}`.
+
+    **Time.** Every deadline and the publication minute use the platform clock. With
+    `ALLOW_CLOCK_CONTROL=true` (demo and tests only), an admin can move it with `POST /api/admin/clock`.
+servers:
+  - url: http://localhost:8080
+tags:
+  - { name: gateway, description: Login, clock, cross-service views }
+  - { name: registration, description: Applications, fees, objections, refunds }
+  - { name: allocation, description: Centres, seat allocation, admit cards }
+  - { name: scanning, description: Hub uploads, attendance, manual review }
+  - { name: scoring, description: Answer keys, objections, result revisions }
+  - { name: results, description: Read model — result lookup, admit cards, QR check }
+  - { name: notification, description: Alerts, delivery status, department feed, vendor receipts }
+  - { name: audit, description: Event archive and traces }
+  - { name: department, description: What a recruiting department receives and can pull }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    trace: { name: x-trace-id, in: header, required: false, schema: { type: string } }
+  schemas:
+    Error: { type: object, properties: { error: { type: string } } }
+    Applicant:
+      type: object
+      required: [name, dob, phone, email, districtPrefs, password]
+      properties:
+        name: { type: string, maxLength: 200 }
+        dob: { type: string, format: date }
+        phone: { type: string, minLength: 10, maxLength: 15 }
+        email: { type: string, format: email }
+        category: { type: string, default: GEN, description: "SC/ST/PWD… get a full fee waiver" }
+        districtPrefs: { type: array, minItems: 3, maxItems: 3, items: { type: string } }
+        deptPrefs: { type: array, items: { type: string }, description: Recruiting departments in order of preference }
+        groundFloor: { type: boolean, default: false }
+        scribe: { type: boolean, default: false }
+        password: { type: string, minLength: 4 }
+    Centre:
+      type: object
+      required: [id, name, district, capacity, groundFloorSeats, scribeSeats]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        district: { type: string }
+        address: { type: string }
+        capacity: { type: integer, minimum: 1, description: Seats per shift }
+        groundFloorSeats: { type: integer, minimum: 0 }
+        scribeSeats: { type: integer, minimum: 0 }
+    AnswerKey:
+      type: object
+      required: [shift, stage, questions, reason]
+      properties:
+        shift: { type: integer, minimum: 1, maximum: 3 }
+        stage: { type: string, enum: [provisional, final] }
+        questions:
+          type: array
+          minItems: 150
+          maxItems: 150
+          items:
+            type: object
+            properties:
+              q: { type: integer }
+              accept: { type: array, items: { type: string, enum: [A, B, C, D] }, description: Any of these is correct }
+              dropped: { type: boolean, description: Everyone gets +1 }
+        reason: { type: string }
+        notes: { type: object, additionalProperties: { type: string }, description: Per-question explanation shown to candidates }
+        objectionDeadline: { type: string, format: date-time }
+    Result:
+      type: object
+      properties:
+        revision: { type: integer }
+        publishedAt: { type: string, format: date-time }
+        reason: { type: string }
+        rollNo: { type: string }
+        name: { type: string }
+        shift: { type: integer }
+        raw: { type: number, description: "Raw marks (+1 / −0.25 / 0, dropped = +1)" }
+        normalised: { type: number }
+        rank: { type: integer, nullable: true }
+        correct: { type: integer }
+        wrong: { type: integer }
+        blank: { type: integer }
+        keyVersion: { type: integer }
+        normalisationNumber: { type: integer }
+        selectedFor: { type: string, nullable: true }
+        changes:
+          type: array
+          description: Why marks changed between key versions and revisions (per question, plus normalisation)
+          items: { type: object }
+        history: { type: array, items: { type: object }, description: Every earlier revision for this candidate }
+    SelectionNotification:
+      type: object
+      description: Body POSTed to a department endpoint. Verify `x-ph-signature` (see docs/events.md §6).
+      properties:
+        id: { type: string, description: Source event id — dedupe on it }
+        seq: { type: integer, description: Increases per department; delivered strictly in order }
+        type: { type: string, example: scoring.selection.published }
+        departmentId: { type: string }
+        data:
+          type: object
+          properties:
+            revision: { type: integer }
+            previousRevision: { type: integer, nullable: true }
+            publishAt: { type: string, format: date-time }
+            reason: { type: string }
+            vacancies: { type: integer }
+            selected: { type: array, items: { type: object, properties: { rank: { type: integer }, rollNo: { type: string }, applicationNo: { type: string }, name: { type: string }, normalised: { type: number } } } }
+            added: { type: array, items: { type: string } }
+            removed: { type: array, items: { type: string } }
+            rankChanges: { type: integer }
+
+security: [{ bearer: [] }]
+
+paths:
+  # ------------------------------------------------------------------ gateway
+  /api/auth/staff:
+    post:
+      tags: [gateway]
+      security: []
+      summary: Staff / hub / centre / department login
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { username: { type: string, example: controller }, password: { type: string } } } } } }
+      responses: { '200': { description: "{ token, role }" }, '401': { description: invalid credentials } }
+  /api/admin/clock:
+    get: { tags: [gateway], security: [], summary: Platform time, responses: { '200': { description: "{ now, offsetMs }" } } }
+    post:
+      tags: [gateway]
+      summary: Move the platform clock (admin; only when ALLOW_CLOCK_CONTROL=true)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { advanceMs: { type: integer }, set: { type: string, format: date-time }, reset: { type: boolean } } } } } }
+      responses: { '200': { description: "{ offsetMs, now }" }, '403': { description: clock control disabled } }
+  /api/admin/invariants:
+    get: { tags: [gateway], summary: "Every invariant check of every service (admin). ok=false if any fails or a service is down", responses: { '200': { description: "{ ok, checks[{service,name,ok,detail}] }" } } }
+  /api/admin/trace/{id}:
+    get:
+      tags: [gateway]
+      summary: Everything one trace id caused, across services (admin, helpdesk)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: "{ traceId, archivedEvents[], producedBy{service: outbox rows} }" } }
+
+  # ------------------------------------------------------------------ registration
+  /api/registration/applicants:
+    post:
+      tags: [registration]
+      security: []
+      summary: Apply. A waived category is confirmed at once; others must pay
+      parameters: [{ $ref: '#/components/parameters/trace' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Applicant' } } } }
+      responses: { '201': { description: "{ id, applicationNo, waived }" }, '400': { description: validation } }
+  /api/registration/admin/applicants/bulk:
+    post:
+      tags: [registration]
+      summary: Bulk import (admin; demo/scale data). Idempotent per applicationNo
+      requestBody: { content: { application/json: { schema: { type: object, properties: { applicants: { type: array, items: { $ref: '#/components/schemas/Applicant' } } } } } } }
+      responses: { '200': { description: "{ created, existing }" } }
+  /api/registration/auth/login:
+    post:
+      tags: [registration]
+      security: []
+      summary: Candidate login
+      requestBody: { content: { application/json: { schema: { type: object, properties: { applicationNo: { type: string }, password: { type: string } } } } } }
+      responses: { '200': { description: "{ token }" }, '401': { description: invalid credentials } }
+  /api/registration/applicants/me:
+    get: { tags: [registration], summary: My application, fee status and payments (candidate), responses: { '200': { description: applicant } } }
+  /api/registration/applicants/me/photo:
+    put:
+      tags: [registration]
+      summary: Replace my photo (candidate). If my card exists, only my card is regenerated, at urgent priority
+      requestBody: { content: { application/json: { schema: { type: object, properties: { imageBase64: { type: string } } } } } }
+      responses: { '200': { description: "{ photoVersion }" } }
+  /api/registration/applicants/lookup:
+    get:
+      tags: [registration]
+      summary: Find an applicant (helpdesk, admin)
+      parameters: [{ name: q, in: query, schema: { type: string }, description: application number or phone }]
+      responses: { '200': { description: applicants } }
+  /api/registration/payments/exam-fee:
+    post:
+      tags: [registration]
+      summary: Start (or resume) paying the exam fee (candidate)
+      description: |
+        One open attempt per applicant (unique index). If the fee is already confirmed → 409.
+        If the gateway times out, the attempt stays `pending` and the reconciler settles it by
+        status query. A second success is refunded automatically, never kept.
+      responses: { '200': { description: "{ paymentId, status, redirectUrl? }" }, '409': { description: already paid } }
+  /api/registration/payments/mine:
+    get: { tags: [registration], summary: My payment attempts and refunds (candidate), responses: { '200': { description: list } } }
+  /api/registration/payments/callback:
+    post:
+      tags: [registration]
+      security: []
+      summary: Payment gateway callback (signed by the gateway; duplicates and late arrivals are safe)
+      parameters: [{ name: x-gateway-signature, in: header, required: true, schema: { type: string }, description: HMAC-SHA256 over canonical JSON }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { eventId: { type: string }, ref: { type: string }, status: { type: string, enum: [succeeded, failed, pending] } } } } } }
+      responses: { '200': { description: accepted (also for duplicates) }, '401': { description: bad signature } }
+  /api/registration/admin/payments/offline:
+    post:
+      tags: [registration]
+      summary: Settle bank-challan payments (finance, admin). Same settle path as an online success
+      requestBody: { content: { application/json: { schema: { type: object, properties: { applicationNos: { type: array, maxItems: 5000, items: { type: string } } } } } } }
+      responses: { '200': { description: "{ settled }" } }
+  /api/registration/admin/finance/summary:
+    get: { tags: [registration], summary: "Charges, refunds, double-charge check (finance, admin)", responses: { '200': { description: summary } } }
+  /api/registration/objections:
+    post:
+      tags: [registration]
+      summary: File an objection to the provisional key (candidate; ₹100, refunded once if upheld)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { questionNo: { type: integer, minimum: 1, maximum: 150 }, claimedAnswer: { type: string, enum: [A, B, C, D] }, reason: { type: string } } } } } }
+      responses: { '201': { description: "{ objectionId, paymentId }" }, '409': { description: window closed or duplicate } }
+  /api/registration/objections/mine:
+    get: { tags: [registration], summary: My objections, their outcome and refund (candidate), responses: { '200': { description: list } } }
+
+  # ------------------------------------------------------------------ allocation
+  /api/allocation/admin/centres/bulk:
+    post:
+      tags: [allocation]
+      summary: Register / update centres (controller, admin)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { centres: { type: array, items: { $ref: '#/components/schemas/Centre' } } } } } } }
+      responses: { '200': { description: "{ count }" } }
+  /api/allocation/admin/centres:
+    get: { tags: [allocation], summary: Centres with fill per shift (controller, admin, helpdesk), responses: { '200': { description: list } } }
+  /api/allocation/admin/allocation/readiness:
+    get: { tags: [allocation], summary: Candidates with confirmed fee vs seats available (controller, admin), responses: { '200': { description: "{ candidates, seats, … }" } } }
+  /api/allocation/admin/allocation/runs:
+    post:
+      tags: [allocation]
+      summary: Run the allocation (controller, admin). `verify` re-runs and compares hashes without writing
+      requestBody: { content: { application/json: { schema: { type: object, properties: { mode: { type: string, enum: [commit, verify], default: commit } } } } } }
+      responses: { '202': { description: "{ runId }" } }
+  /api/allocation/admin/allocation/runs/{id}:
+    get:
+      tags: [allocation]
+      summary: Run status with input/output hashes (controller, admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: run } }
+  /api/allocation/admin/assignments:
+    get:
+      tags: [allocation]
+      summary: Current seat assignments, paged by roll number (controller, admin)
+      parameters: [{ name: after, in: query, schema: { type: string } }, { name: limit, in: query, schema: { type: integer, maximum: 10000 } }]
+      responses: { '200': { description: list } }
+  /api/allocation/admin/centres/{id}/cancel:
+    post:
+      tags: [allocation]
+      summary: Cancel a centre; its candidates are moved, cards reissued (urgent), old cards revoked (controller, admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { reason: { type: string } } } } } }
+      responses: { '200': { description: "{ moved, stranded }" } }
+  /api/allocation/admin/admit-cards/release:
+    post: { tags: [allocation], summary: Queue card generation for every candidate at bulk priority (controller, admin), responses: { '202': { description: "{ queued }" } } }
+  /api/allocation/admin/admit-cards/progress:
+    get: { tags: [allocation], summary: "Release progress: total, issued, queued, failed (controller, admin, helpdesk)", responses: { '200': { description: progress } } }
+  /api/allocation/centre/roster:
+    get: { tags: [allocation], summary: My centre's roster per shift (centre), responses: { '200': { description: list } } }
+
+  # ------------------------------------------------------------------ scanning
+  /api/scanning/hub/batches:
+    post:
+      tags: [scanning]
+      summary: Declare an upload batch (hub). Re-declaring the same batch is idempotent
+      requestBody: { content: { application/json: { schema: { type: object, properties: { batchId: { type: string }, sheets: { type: array, maxItems: 20000, items: { type: object, properties: { sheetId: { type: string }, sha256: { type: string, minLength: 64, maxLength: 64 } } } } } } } } }
+      responses: { '200': { description: "{ batchId, missing[] } — the sheets still to upload (resume point)" } }
+  /api/scanning/hub/batches/{id}:
+    get:
+      tags: [scanning]
+      summary: Batch status — which sheets are received (hub)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: "{ total, received, missing[] }" } }
+  /api/scanning/hub/batches/{id}/sheets/{sheetId}:
+    put:
+      tags: [scanning]
+      summary: Upload one sheet image (hub). Idempotent by sheetId+sha256; stored in object storage
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: sheetId, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+      responses: { '200': { description: "{ sheetId, duplicate }" }, '422': { description: bytes do not match the declared sha256 } }
+  /api/scanning/attendance:
+    post:
+      tags: [scanning]
+      summary: Post attendance (centre). Late, partial, repeated and out-of-order posts are fine (latest recordedAt wins)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { centreId: { type: string }, shift: { type: integer }, final: { type: boolean }, records: { type: array, items: { type: object, properties: { rollNo: { type: string }, present: { type: boolean }, recordedAt: { type: string, format: date-time } } } } } } } } }
+      responses: { '200': { description: "{ applied, ignoredOlder }" } }
+  /api/scanning/review/claim:
+    post: { tags: [scanning], summary: Claim the next sheet needing a person (reviewer), responses: { '200': { description: "task or null" } } }
+  /api/scanning/review/tasks/{sheetId}:
+    get:
+      tags: [scanning]
+      summary: A review task with a signed image URL (reviewer)
+      parameters: [{ name: sheetId, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: task } }
+    post:
+      tags: [scanning]
+      summary: Submit the reading (reviewer)
+      parameters: [{ name: sheetId, in: path, required: true, schema: { type: string } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { rollNo: { type: string }, answers: { type: string, minLength: 150, maxLength: 150, description: "A–D, '-' blank, '*' multi-marked" } } } } } }
+      responses: { '200': { description: ok } }
+  /api/scanning/review/summary:
+    get: { tags: [scanning], summary: Review queue size per shift (reviewer, controller), responses: { '200': { description: summary } } }
+  /api/scanning/admin/scanning/status:
+    get: { tags: [scanning], summary: "Per shift: received, read, in review, flagged, closed (controller, admin)", responses: { '200': { description: status } } }
+  /api/scanning/sheets/mine:
+    get: { tags: [scanning], summary: My answer sheet reading and a signed link to my image only (candidate), responses: { '200': { description: sheet } } }
+
+  # ------------------------------------------------------------------ scoring
+  /api/scoring/expert/keys:
+    post:
+      tags: [scoring]
+      summary: Publish a key version (expert). A final key re-scores every affected sheet
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/AnswerKey' } } } }
+      responses: { '201': { description: "{ keyId, version, changes[] }" } }
+  /api/scoring/keys/{shift}:
+    get:
+      tags: [scoring]
+      security: []
+      summary: Published keys for a shift, every version with reasons
+      parameters: [{ name: shift, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: list } }
+  /api/scoring/expert/objections/summary:
+    get: { tags: [scoring], summary: Objections per question (expert), responses: { '200': { description: summary } } }
+  /api/scoring/admin/departments:
+    post:
+      tags: [scoring]
+      summary: Departments and vacancies (admin)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { departments: { type: array, items: { type: object, properties: { id: { type: string }, name: { type: string }, vacancies: { type: integer } } } } } } } } }
+      responses: { '200': { description: ok } }
+  /api/scoring/admin/scoring/status:
+    get: { tags: [scoring], summary: "Per shift: scoreable, scored against the final key, gate status (admin, controller, expert)", responses: { '200': { description: status } } }
+  /api/scoring/admin/results/revisions:
+    post:
+      tags: [scoring]
+      summary: Announce a result revision at a whole minute ≥30 s ahead (admin)
+      description: |
+        Sealed 30 s before the minute if the gate holds (a final key per shift, scanning closed with an unchanged
+        fingerprint, every scoreable sheet scored against the final key). Otherwise it is blocked and a critical
+        alert is raised — never published partially. `normalisationOverride` is for correcting a shift's
+        parameters (scenario 14) and is recorded with the reason.
+      requestBody: { content: { application/json: { schema: { type: object, required: [publishAt, reason], properties: { publishAt: { type: string, format: date-time }, reason: { type: string }, normalisationOverride: { type: object, additionalProperties: { type: object, properties: { mean: { type: number }, sd: { type: number } } } } } } } } }
+      responses: { '201': { description: "{ revision, publishAt }" }, '400': { description: not on a whole minute / too soon } }
+  /api/scoring/admin/results/revisions/{n}/merit:
+    get:
+      tags: [scoring]
+      summary: Merit list of revision n (admin, controller)
+      parameters: [{ name: n, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: "{ hash, rows }" } }
+    delete:
+      tags: [scoring]
+      summary: Delete the stored merit list (admin; scenario 18)
+      parameters: [{ name: n, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: deleted } }
+  /api/scoring/admin/results/revisions/{n}/rebuild:
+    post:
+      tags: [scoring]
+      summary: Rebuild the merit list from the service's own event history and check the sealed hash (admin)
+      parameters: [{ name: n, in: path, required: true, schema: { type: integer } }]
+      responses: { '200': { description: "{ matches, hash, expected }" } }
+
+  # ------------------------------------------------------------------ results (read model)
+  /api/results/results/meta:
+    get: { tags: [results], security: [], summary: "Server time, the current revision and the next announced minute", responses: { '200': { description: "{ now, current, next, revisions[] }" } } }
+  /api/results/results/lookup:
+    post:
+      tags: [results]
+      security: []
+      summary: Look up a result by roll number + date of birth
+      description: 404 before the announced minute (for everyone), and for a wrong roll/DOB pair (same message). Failed matches are rate limited per client IP.
+      requestBody: { content: { application/json: { schema: { type: object, properties: { rollNo: { type: string }, dob: { type: string, format: date } } } } } }
+      responses: { '200': { description: result, content: { application/json: { schema: { $ref: '#/components/schemas/Result' } } } }, '404': { description: not published / no match }, '429': { description: too many failed lookups } }
+  /api/results/results/me:
+    get: { tags: [results], summary: My result with every revision and explanation (candidate), responses: { '200': { description: result, content: { application/json: { schema: { $ref: '#/components/schemas/Result' } } } } } }
+  /api/results/provisional/me:
+    get: { tags: [results], summary: My provisional score per published key version (candidate) — not a result, responses: { '200': { description: list } } }
+  /api/results/admit-cards/me:
+    get: { tags: [results], summary: "Where my admit card is: queued (position) / issued / revoked, with seat (candidate)", responses: { '200': { description: status } } }
+  /api/results/admit-cards/me/pdf:
+    get: { tags: [results], summary: Download my current card PDF (candidate), responses: { '200': { description: PDF, content: { application/pdf: {} } }, '404': { description: not generated yet } } }
+  /api/results/verify/{token}:
+    get:
+      tags: [results]
+      security: []
+      summary: Public QR check. Valid/invalid, roll, centre, shift and a masked name only
+      parameters: [{ name: token, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: "{ valid, status, rollNo, maskedName, centre, shift, replacedAt? }" }, '404': { description: unknown } }
+  /api/results/helpdesk/candidates/{applicationNo}:
+    get:
+      tags: [results]
+      summary: Everything the helpdesk needs to answer "where is my card / why did my marks change" (helpdesk)
+      parameters: [{ name: applicationNo, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: view } }
+  /api/results/admin/read-model/rebuild:
+    post: { tags: [results], summary: Drop and rebuild the read model from the event archive (admin), responses: { '200': { description: "{ events }" } } }
+
+  # ------------------------------------------------------------------ notification
+  /api/notification/admin/alerts:
+    get: { tags: [notification], summary: Operational alerts (dead letters, corrupt sheets, blocked revisions, unreachable departments…), responses: { '200': { description: list } } }
+  /api/notification/admin/notifications/summary:
+    get: { tags: [notification], summary: Per kind and channel — queued, sent, delivered, failed, unreached, responses: { '200': { description: summary } } }
+  /api/notification/admin/notifications/unreached:
+    get: { tags: [notification], summary: Candidates reached on no channel (helpdesk call list), responses: { '200': { description: list } } }
+  /api/notification/admin/departments/endpoints:
+    post:
+      tags: [notification]
+      summary: Register department webhook URLs and signing secrets (admin)
+      requestBody: { content: { application/json: { schema: { type: object, properties: { endpoints: { type: array, items: { type: object, properties: { departmentId: { type: string }, name: { type: string }, url: { type: string, format: uri }, secret: { type: string, minLength: 16 } } } } } } } } }
+      responses: { '200': { description: ok } }
+  /api/notification/vendors/{channel}/receipts:
+    post:
+      tags: [notification]
+      security: []
+      summary: Delivery receipts from the SMS / WhatsApp vendor (late and duplicate receipts are fine)
+      parameters: [{ name: channel, in: path, required: true, schema: { type: string, enum: [sms, whatsapp] } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { clientRef: { type: string, format: uuid }, status: { type: string, enum: [delivered, failed] } } } } } }
+      responses: { '200': { description: ok } }
+
+  # ------------------------------------------------------------------ department
+  /api/notification/departments/me/feed:
+    get:
+      tags: [department]
+      summary: Pull my selection notifications in order (department) — the catch-up path after downtime
+      parameters: [{ name: afterSeq, in: query, schema: { type: integer, default: 0 } }]
+      responses: { '200': { description: "[{ seq, type, payload, status, attempts, delivered_at }] (max 100; only items whose minute has come)" } }
+  /{departmentWebhookUrl}:
+    post:
+      tags: [department]
+      security: []
+      summary: (Outbound) what ParikshaHub POSTs to a department's registered URL
+      parameters:
+        - { name: departmentWebhookUrl, in: path, required: true, schema: { type: string }, description: The URL the department registered }
+        - { name: x-ph-signature, in: header, required: true, schema: { type: string, example: "t=1765101600,v1=5b1d…" }, description: "hex HMAC-SHA256(secret, t + '.' + rawBody)" }
+        - { name: x-ph-event-id, in: header, required: true, schema: { type: string } }
+        - { name: x-ph-seq, in: header, required: true, schema: { type: integer } }
+      requestBody: { content: { application/json: { schema: { $ref: '#/components/schemas/SelectionNotification' } } } }
+      responses: { '2xx': { description: Delivered; anything else is retried with back-off for 7 days } }
+
+  # ------------------------------------------------------------------ audit
+  /api/audit/events:
+    get:
+      tags: [audit]
+      summary: Archived events in order (admin) — the history read models and the merit list are rebuilt from
+      parameters: [{ name: types, in: query, schema: { type: string } }, { name: after, in: query, schema: { type: integer } }, { name: limit, in: query, schema: { type: integer } }]
+      responses: { '200': { description: list } }
+  /api/audit/trace/{id}:
+    get:
+      tags: [audit]
+      summary: Archived events with this trace id (admin, helpdesk)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: list } }
+  /api/audit/stats:
+    get: { tags: [audit], summary: Event counts per type (admin), responses: { '200': { description: stats } } }
