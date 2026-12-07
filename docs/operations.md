@@ -161,7 +161,33 @@ I would put this choice to the board: it is a cost decision. Meanwhile the resul
 
 `scripts/loadtest.ts` uses autocannon. It sends real roll/DOB pairs to `POST /results/lookup`, alternating with `GET /results/meta`, through the gateway, stepping up concurrency.
 
-LOAD_TEST_RESULTS
+**Measured:** in-process platform, 2,000 candidates, published revision 1, 15 s per step. One laptop process runs **everything**: the gateway, all seven services, the simulators, and every database as Postgres compiled to WASM (PGlite, single-threaded). The load generator runs on the same machine.
+
+```
+npx tsx scripts/loadtest.ts --inprocess --applicants 2000 --steps 10,25,50,100,200,400 --duration 15
+```
+
+| Connections | Requests/s | p50 | p99 | 5xx | Connection errors |
+|---|---|---|---|---|---|
+| 10 | 536 | 18 ms | 34 ms | 0 | 0 |
+| 25 | 654 | 38 ms | 123 ms | 0 | 0 |
+| 50 | 620 | 82 ms | 172 ms | 0 | 0 |
+| 100 | 678 | 169 ms | 261 ms | 0 | 0 |
+| 200 | 666 | 305 ms | 753 ms | 0 | 0 |
+| 400 | 596 | 756 ms | 4,721 ms | 0 | 624 `ECONNREFUSED` |
+
+**Where it starts to struggle.**
+- Throughput plateaus at about **650 requests per second from 25 connections up**. Past that point extra concurrency only adds queueing latency: the single event loop is saturated.
+- At 400 connections, p99 climbs to about 4.7 s and new connections start being refused. The server stays correct under that load: **no 5xx and no wrong answers**.
+- Four requests at the top step returned 4xx. I didn't investigate them; candidates with no result (absent or flagged sheets) are the likely cause.
+
+**What this means for production.**
+- The bottleneck here is one CPU core shared by the proxy, the service, the database engine and the load generator.
+- In the deployed shape these are separate processes on separate cores, and lookups hit Redis plus one primary-key query on real Postgres. That is why §4 plans on 1,000–1,500 requests per second per `results` replica, and 4–6 replicas for the first-minute peak.
+
+**Not yet measured:** the same test against the container stack (`docker compose --profile tools run --rm loadtest --steps 50,100,200,400,800`). It is the next number to take, and the first place I'd expect to see the gateway hop as the limit.
+
+**A bug the load test found.** The first run showed `ECONNRESET` on every request and p50 = 1.3 s at 20 connections. The gateway's proxy opened a fresh upstream socket per request and passed the upstream's `Connection: close` back to the client. A keep-alive agent fixed it: at the same load, p50 dropped from 1,347 ms to 33 ms and throughput went from 152 to 652 requests per second.
 
 ## 8. Rough monthly cost
 

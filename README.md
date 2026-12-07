@@ -106,7 +106,7 @@ docker compose --profile tools run --rm loadtest --steps 25,50,100,200,400 --dur
 # no Docker:  cd backend && npx tsx scripts/loadtest.ts --inprocess --applicants 2000 --steps 25,50,100,200
 ```
 
-Measured numbers and where it starts to struggle are in [docs/operations.md](docs/operations.md#load-test).
+Measured numbers and where it starts to struggle are in [docs/operations.md](docs/operations.md#7-load-test).
 
 ## Scale, stop, kill, restart
 
