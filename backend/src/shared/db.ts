@@ -22,7 +22,8 @@ export interface Db {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const migrationsDir = (service: string) => path.resolve(here, '../../migrations', service);
+// src/shared -> ../../migrations (tsx) ; dist/src/shared -> ../../../migrations (compiled)
+export const migrationsDir = (service: string) => path.resolve(process.env.MIGRATIONS_DIR ?? path.resolve(here, here.includes(`${path.sep}dist${path.sep}`) ? '../../../migrations' : '../../migrations'), service);
 
 class PgClientDb implements Db {
   constructor(private client: pg.PoolClient) {}
@@ -59,7 +60,15 @@ export async function connectPg(url: string, service: string, poolSize = 10): Pr
   const pool = new pg.Pool({ connectionString: url, max: poolSize });
   // numeric -> string by default; bigint (int8) we parse as number (counts / seq fit in 2^53)
   pg.types.setTypeParser(20, (v) => parseInt(v, 10));
-  await migratePg(drizzlePg(pool), { migrationsFolder: migrationsDir(service) });
+  // A service and its workers start together: serialise migrations with a session advisory lock.
+  const lockClient = await pool.connect();
+  try {
+    await lockClient.query('SELECT pg_advisory_lock(727272)');
+    await migratePg(drizzlePg(pool), { migrationsFolder: migrationsDir(service) });
+  } finally {
+    await lockClient.query('SELECT pg_advisory_unlock(727272)').catch(() => {});
+    lockClient.release();
+  }
   return new PgDb(pool);
 }
 

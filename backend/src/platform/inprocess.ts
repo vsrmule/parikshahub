@@ -41,15 +41,15 @@ export interface InProcess {
   stop(): Promise<void>;
 }
 
-async function reserve(state: { closing: boolean }): Promise<{ server: http.Server; url: string; attach: (app: express.Express | http.RequestListener) => void }> {
+async function reserve(state: { closing: boolean }, port = 0, host = '127.0.0.1'): Promise<{ server: http.Server; url: string; attach: (app: express.Express | http.RequestListener) => void }> {
   let handler: http.RequestListener = (_q, s) => { s.statusCode = 503; s.end(); };
   const server = http.createServer((q, s) => (state.closing ? (s.statusCode = 503, s.end()) : handler(q, s)));
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', 4096, () => r()));
+  await new Promise<void>((r) => server.listen(port, host, 4096, () => r()));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return { server, url, attach: (app) => { handler = app as http.RequestListener; } };
 }
 
-export async function startInProcess(o: { tuning?: Partial<Tuning>; sweepEveryMs?: number; seed?: number; port?: number } = {}): Promise<InProcess> {
+export async function startInProcess(o: { tuning?: Partial<Tuning>; sweepEveryMs?: number; seed?: number; port?: number; webDir?: string } = {}): Promise<InProcess> {
   const clock = new OffsetClock();
   const bus = new MemoryBus();
   const store = new MemoryObjectStore();
@@ -58,7 +58,7 @@ export async function startInProcess(o: { tuning?: Partial<Tuning>; sweepEveryMs
 
   const state = { closing: false };
   const slots: Record<string, Awaited<ReturnType<typeof reserve>>> = {};
-  for (const n of [...SERVICES, 'gateway', 'payment', 'sms', 'whatsapp', 'department']) slots[n] = await reserve(state);
+  for (const n of [...SERVICES, 'gateway', 'payment', 'sms', 'whatsapp', 'department']) slots[n] = await reserve(state, n === 'gateway' ? o.port ?? 0 : 0, n === 'gateway' && o.port ? '0.0.0.0' : '127.0.0.1');
   const gw = () => slots.gateway.url;
 
   const sims = {
@@ -91,7 +91,7 @@ export async function startInProcess(o: { tuning?: Partial<Tuning>; sweepEveryMs
   }
   slots.gateway.attach(gatewayApp({
     services: Object.fromEntries(SERVICES.map((s) => [s, slots[s].url])), clock,
-    setClockOffset: async (ms) => { clock.offsetMs = ms; }, currentOffset: async () => clock.offsetMs,
+    setClockOffset: async (ms) => { clock.offsetMs = ms; }, currentOffset: async () => clock.offsetMs, webDir: o.webDir,
   }));
 
   // ---- pump: relay outboxes, deliver messages, run sweepers on their schedules
